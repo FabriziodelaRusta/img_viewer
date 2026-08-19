@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="fr" data-version="5.3">
+<head>
+  <meta charset="UTF-8" />
+  <title>GPX Polyline Viewer v5.3</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+  <style>
+    html, body { margin:0; padding:0; height:100%; width:100%; font-family:sans-serif; }
+    #map { position:absolute; top:0; left:0; right:0; bottom:0; z-index:0; }
+
+    .panel { position:absolute; top:0; bottom:0; width:20%; overflow:auto; background:rgba(255,255,255,0.7); padding:10px; z-index:1; }
+    .left-panel { left:0; }
+    .right-panel { right:0; }
+
+    .gpx-item { border:2px solid #ccc; border-radius:8px; padding:6px; margin:6px 0; display:flex; align-items:center; gap:8px; background:#fff; }
+    .gpx-item span { font-size:14px; }
+    .counter { font-size:12px; margin-left:8px; color:#555; }
+
+    .map-overlay { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); background:rgba(255,255,255,0.8); padding:4px 12px; border-radius:6px; font-size:12px; color:#333; text-align:center; pointer-events:none; z-index:1000; }
+
+    .logo-overlay { position:absolute; bottom:10px; right:73%; z-index:1000; pointer-events:none; }
+    .logo-overlay img { height:120px; }
+
+    .leaflet-top.leaflet-left { left:auto; right:22%; top:10px; }
+
+    #picList img { max-width:100%; height:80px; object-fit:cover; margin:5px 0; border-radius:6px; border:1px solid #ccc; background:#fff; cursor:pointer; }
+    #picList img.geo { border:2px solid blue; }
+
+    .custom-red-dot .dot {
+      width: 12px; height: 12px; background: red; border-radius: 50%; border: 1px solid #900;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .custom-red-dot.hover .dot { transform: scale(1.5); background: orange; }
+
+    .viewer {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.85);
+      z-index: 3000; align-items: center; justify-content: center; flex-direction: row;
+    }
+    .viewer img {
+      max-width: 80%; max-height: 90%; border-radius: 8px; box-shadow: 0 0 20px #000;
+    }
+    .viewer .arrow { font-size: 48px; color: white; cursor: pointer; user-select: none; margin: 0 20px; }
+    .viewer .close { position: absolute; top: 20px; right: 30px; font-size: 32px; color: white; cursor: pointer; }
+
+    .loading-overlay {
+      position: fixed; inset: 0; background: rgba(255,255,255,0.6);
+      display: none; align-items: center; justify-content: center; z-index: 4000;
+    }
+    .spinner {
+      width: 64px; height: 64px; border: 6px solid #999; border-top-color: #e63946;
+      border-radius: 50%; animation: spin 0.8s linear infinite; position: relative;
+    }
+    .spinner::after {
+      content: "RPA"; position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, -50%); font-size: 14px; font-weight: bold; color: #e63946;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="panel left-panel">
+    <h3>GPX Files</h3>
+    <div>
+      <!-- Permet un fichier ou un dossier -->
+      <input id="gpxInput" type="file" webkitdirectory multiple accept=".gpx"/>
+      <span id="gpxCount" class="counter">0 gpx dans le dossier</span>
+    </div>
+    <div id="gpxList"></div>
+  </div>
+
+  <div id="map">
+    <div class="map-overlay">
+      Version <span id="version"></span> — Auteur: Fabrizio de la Rusta
+    </div>
+    <div class="logo-overlay">
+      <img src="data:image/png;base64,...TON_LOGO_BASE64..." alt="Logo"/>
+    </div>
+  </div>
+
+  <div class="panel right-panel">
+    <h3>Pictures</h3>
+    <input id="picInput" type="file" webkitdirectory multiple accept="image/*"/>
+    <div id="picList"></div>
+  </div>
+
+  <div id="viewer" class="viewer">
+    <div class="arrow" id="prev">&#10094;</div>
+    <img id="viewerImg" src="" alt="Grande photo"/>
+    <div class="arrow" id="next">&#10095;</div>
+    <div class="close" id="close">&times;</div>
+  </div>
+
+  <div id="loading" class="loading-overlay">
+    <div class="spinner"></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/exif-js"></script>
+  <script>
+    const map = L.map('map').setView([50.605, 3.387], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+    document.getElementById('version').textContent =
+      document.documentElement.getAttribute('data-version');
+
+    const loading = document.getElementById('loading');
+    function showLoading() { loading.style.display = 'flex'; }
+    function hideLoading() { loading.style.display = 'none'; }
+
+    const colors = ['#e63946','#2a9d8f','#f4a261','#264653','#8a2be2','#ff7f50','#20b2aa','#6a4c93','#3a86ff','#ff006e'];
+    const activeLayers = new Map();
+
+    async function parseGPX(file, color) {
+      const text = await file.text();
+      const xml = new DOMParser().parseFromString(text, "application/xml");
+      const trkpts = [...xml.getElementsByTagName("trkpt")];
+      const pts = trkpts.map(pt => [
+        parseFloat(pt.getAttribute("lat")),
+        parseFloat(pt.getAttribute("lon"))
+      ]);
+      return L.polyline(pts, { color, weight:3, opacity:0.9 });
+    }
+
+    function fitAllActiveLayers() {
+      if (activeLayers.size === 0) return;
+      let bounds = null;
+      activeLayers.forEach(layer => {
+        const b = layer.getBounds();
+        bounds = bounds ? bounds.extend(b) : b;
+      });
+      if (bounds) map.fitBounds(bounds, { padding:[20,20] });
+    }
+
+    document.getElementById('gpxInput').addEventListener('change', async e => {
+      showLoading();
+      const list = document.getElementById('gpxList');
+      list.innerHTML = '';
+
+      // Autoriser un seul fichier .gpx OU un dossier — afficher uniquement .gpx
+      const files = [...e.target.files].filter(f => f.name.toLowerCase().endsWith('.gpx'));
+      document.getElementById('gpxCount').textContent = files.length + ' gpx dans le dossier';
+
+      // Nettoyer couches précédentes
+      activeLayers.forEach(layer => map.removeLayer(layer));
+      activeLayers.clear();
+
+      // Créer les entrées et ajouter toutes les traces par défaut
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        const color = colors[idx % colors.length];
+
+        const div = document.createElement('div');
+        div.className = 'gpx-item';
+        div.style.borderColor = color;
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = true; // tous cochés par défaut
+
+        const label = document.createElement('span');
+        label.textContent = file.name;
+
+        div.appendChild(cb);
+        div.appendChild(label);
+        list.appendChild(div);
+
+        cb.addEventListener('change', async () => {
+          const name = file.name;
+          if (cb.checked) {
+            // Si déjà présent, ne pas dupliquer
+            if (activeLayers.has(name)) return;
+            const layer = await parseGPX(file, color);
+            layer.addTo(map);
+            activeLayers.set(name, layer);
+            fitAllActiveLayers();
+          } else {
+            const layer = activeLayers.get(name);
+            if (layer) {
+              map.removeLayer(layer);
+              activeLayers.delete(name);
+              fitAllActiveLayers();
+            }
+          }
+        });
+
+        // Déclencher l’ajout pour tous
+        cb.dispatchEvent(new Event('change'));
+      }
+
+      // Ajuster le zoom pour englober tous les GPX sélectionnés
+      fitAllActiveLayers();
+      hideLoading();
+    });
+    function toDecimal(arr, ref) {
+      const d = arr[0] + arr[1]/60 + arr[2]/3600;
+      return (ref === "S" || ref === "W") ? -d : d;
+    }
+
+    const redDotIcon = L.divIcon({
+      className: "custom-red-dot",
+      html: '<div class="dot"></div>',
+      iconSize: [12, 12],
+      iconAnchor: [6, 6]
+    });
+
+    const viewer = document.getElementById('viewer');
+    const viewerImg = document.getElementById('viewerImg');
+    const closeBtn = document.getElementById('close');
+    const prevBtn = document.getElementById('prev');
+    const nextBtn = document.getElementById('next');
+
+    let photos = []; // [{ file, date, coords, url }]
+    let currentIndex = 0;
+
+    function showViewerAt(index) {
+      if (index < 0 || index >= photos.length) return;
+      currentIndex = index;
+      viewerImg.src = photos[currentIndex].url;
+      viewer.style.display = 'flex';
+    }
+    closeBtn.addEventListener('click', () => { viewer.style.display = 'none'; });
+    prevBtn.addEventListener('click', () => { if (currentIndex > 0) showViewerAt(currentIndex - 1); });
+    nextBtn.addEventListener('click', () => { if (currentIndex < photos.length - 1) showViewerAt(currentIndex + 1); });
+
+    document.getElementById('picInput').addEventListener('change', async e => {
+      showLoading();
+      const list = document.getElementById('picList');
+      list.innerHTML = '';
+      const files = [...e.target.files].filter(f => f.type.startsWith('image/'));
+
+      const enriched = await Promise.all(files.map(file => new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onload = function(ev) {
+          const imgEl = new Image();
+          imgEl.onload = function() {
+            try {
+              EXIF.getData(imgEl, function() {
+                const date = EXIF.getTag(this, "DateTimeOriginal");
+                const lat = EXIF.getTag(this, "GPSLatitude");
+                const lon = EXIF.getTag(this, "GPSLongitude");
+                const latRef = EXIF.getTag(this, "GPSLatitudeRef");
+                const lonRef = EXIF.getTag(this, "GPSLongitudeRef");
+                let coords = null;
+                if (lat && lon && latRef && lonRef) {
+                  coords = [toDecimal(lat, latRef), toDecimal(lon, lonRef)];
+                }
+                resolve({ file, date, coords, dataUrl: ev.target.result });
+              });
+            } catch (err) {
+              resolve({ file, date: null, coords: null, dataUrl: ev.target.result });
+            }
+          };
+          imgEl.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      })));
+
+      // Tri par date EXIF
+      enriched.sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+
+      // Tableau global des photos + URL blob
+      photos = enriched.map(item => ({
+        file: item.file,
+        date: item.date,
+        coords: item.coords || null,
+        url: URL.createObjectURL(item.file)
+      }));
+
+      // Miniatures + markers + interactions
+      photos.forEach((item, idx) => {
+        const thumb = document.createElement('img');
+        thumb.src = item.url;
+        list.appendChild(thumb);
+
+        // Clic miniature -> visionneuse
+        thumb.addEventListener('click', () => { showViewerAt(idx); });
+
+        if (item.coords) {
+          thumb.classList.add('geo');
+
+          const latlng = L.latLng(item.coords[0], item.coords[1]);
+          const marker = L.marker(latlng, { icon: redDotIcon }).addTo(map)
+            .bindPopup(`<div style="text-align:center">
+                          <div style="font-size:12px;margin-bottom:6px;">${item.date || 'Date inconnue'}</div>
+                          <img src="${item.url}" style="width:120px;border-radius:6px"/>
+                        </div>`);
+
+          // Survol marker -> surbrillance
+          marker.on('mouseover', () => { if (marker._icon) marker._icon.classList.add('hover'); });
+          marker.on('mouseout',  () => { if (marker._icon) marker._icon.classList.remove('hover'); });
+
+          // Survol miniature -> surbrillance + centrer la carte sur le point (sans changer le zoom)
+          thumb.addEventListener('mouseover', () => {
+            if (marker._icon) marker._icon.classList.add('hover');
+            map.setView(latlng, map.getZoom(), { animate: true });
+          });
+          thumb.addEventListener('mouseout', () => {
+            if (marker._icon) marker._icon.classList.remove('hover');
+          });
+        }
+      });
+
+      hideLoading();
+    });
+  </script>
+</body>
+</html>
